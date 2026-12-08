@@ -204,12 +204,17 @@ type Bind =
         Bind.el( items, fun p -> Bind.promise(p, view, waiting, error) )
 
     static member promise (p : JS.Promise<'T>, view : 'T  -> SutilElement, waiting: SutilElement, error : Exception -> SutilElement)=
-        Bind.el(  p.ToObservable(), fun state ->
-            match state with
-            | PromiseState.Waiting -> waiting
-            | PromiseState.Error x -> error x
-            | PromiseState.Result r ->  view r
-        )
+        let state = p.ToObservable()
+        CoreElements.fragment [
+            // The promise's store goes with the binding, or every bound promise stays registered
+            CoreElements.disposeOnUnmount [ state ]
+            Bind.el( state, fun state ->
+                match state with
+                | PromiseState.Waiting -> waiting
+                | PromiseState.Error x -> error x
+                | PromiseState.Result r ->  view r
+            )
+        ]
 
     static member promise (p : JS.Promise<'T>, view : 'T  -> SutilElement) =
         let w = el "div" [ CoreElements.class' "promise-waiting"; text "waiting..."]

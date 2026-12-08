@@ -168,9 +168,13 @@ let bindPromise<'T>  (p : JS.Promise<'T>)
         (result: 'T -> SutilElement)
         (fail : Exception -> SutilElement)
         : SutilElement =
-    let x = ObservablePromise<'T>(p)
+    let x = new ObservablePromise<'T>(p)
     //x.Run p
-    bindPromiseStore x waiting result fail
+    // The promise's store goes with the binding, or every bound promise stays registered
+    CoreElements.fragment [
+        CoreElements.disposeOnUnmount [ x ]
+        bindPromiseStore x waiting result fail
+    ]
 
 type BindFn<'T> = IObservable<'T> -> ('T -> SutilElement) -> SutilElement
 let private getInputChecked el = Interop.get el "checked"

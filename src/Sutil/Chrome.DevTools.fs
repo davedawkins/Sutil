@@ -1,3 +1,4 @@
+#nowarn "3884" // inject sends fn's JS source to eval on purpose; F# 10 flags it (Fable 6)
 namespace Chrome
 
 open System

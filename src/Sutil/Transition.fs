@@ -273,6 +273,9 @@ let private findTransition (intro:bool) (trans : TransitionAttribute list) : Tra
                     | _ -> None
     result
 
+/// Whether `trans` plays a transition on the way in (`intro`) or out
+let internal hasTransition (intro : bool) (trans : TransitionAttribute list) = (findTransition intro trans).IsSome
+
 let transitionNode  (el : HTMLElement)
                     (trans : TransitionAttribute list)
                     (initProps : TransitionProp list) // Likely to just be Key, if anything

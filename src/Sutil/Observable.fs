@@ -235,15 +235,24 @@ module Observable =
         { new System.IObservable<'T> with
             member _.Subscribe( h : IObserver<'T> ) =
 
-                let timer = ObservableHelpers.createTimeout()
                 let mutable _value : 'T option = None
+                // The pending timer goes with the subscription: left armed, the callback ran after its subscriber had
+                // gone (fsimgo #1620)
+                let mutable pending = -1
+
+                let cancel () =
+                    if pending >= 0 then
+                        Fable.Core.JS.clearTimeout pending
+                        pending <- -1
 
                 let notify () =
+                    pending <- -1
                     h.OnNext( _value.Value )
 
                 let attempt (x : 'T) =
                     _value <- Some x
-                    timer timeoutMs notify
+                    cancel ()
+                    pending <- Sutil.DomHelpers._setTimeout notify timeoutMs
 
                 let disposeA = source.Subscribe( fun x ->
                     try 
@@ -252,7 +261,7 @@ module Observable =
                         ex -> h.OnError ex
 
                 )
-                Helpers.disposable (fun _ -> disposeA.Dispose() )
+                Helpers.disposable (fun _ -> cancel (); disposeA.Dispose() )
         }
 
 

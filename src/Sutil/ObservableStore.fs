@@ -66,7 +66,25 @@ module ObservableStore =
         open Fable.Core.JsInterop
 
         // let mutable nextId = 0
-        let idToStore = new Dictionary<int,IStore<obj>>()
+        // Each store through a WeakRef, its entry gone once the store is collected: held strongly, every store nobody
+        // disposed stayed for the page's life, with all its value and its subscribers held (fsimgo #1620)
+        let idToStore = new Dictionary<int,obj>()
+
+        [<Emit("new WeakRef($0)")>]
+        let private weakRef (s : obj) : obj = jsNative
+
+        [<Emit("$0.deref()")>]
+        let private deref (r : obj) : IStore<obj> = jsNative
+
+        [<Emit("new FinalizationRegistry($0)")>]
+        let private finalizationRegistry (cleanup : int -> unit) : obj = jsNative
+
+        let private collected = finalizationRegistry (fun id -> idToStore.Remove(id) |> ignore)
+
+        let private liveStore (id : int) : IStore<obj> option =
+            match idToStore.TryGetValue id with
+            | true, r -> let s = deref r in if isNull (box s) then None else Some s
+            | _ -> None
         // let storeToId = new Dictionary<obj,int>()
         //let disposed = new Dictionary<obj,int>()
 
@@ -77,7 +95,8 @@ module ObservableStore =
             let id = s.Id
             if idToStore.ContainsKey(s.Id) then failwith "Store is already registered!"
             if logEnabled() then log $"make store #{id}"
-            idToStore[id] <- unbox s
+            idToStore[id] <- weakRef s
+            collected?register(s, id)
             // storeToId.[s] <- id
             CustomDispatch<_>.dispatch(Window.document,DomHelpers.Event.NewStore)
 
@@ -98,7 +117,9 @@ module ObservableStore =
             | x -> Logging.error $"disposing store {id}: {x.Message}"
 
         let getStoreById id : IStoreDebugger =
-            (idToStore[id]).Debugger
+            match liveStore id with
+            | Some s -> s.Debugger
+            | None -> failwith $"No store #{id}"
 
         let controlBlock () : DevToolsControl.IControlBlock = {
             new DevToolsControl.IControlBlock with
@@ -106,7 +127,7 @@ module ObservableStore =
                 member _.Version = { Major = 0; Minor = 1; Patch = 0 }
                 member _.GetOptions() = DevToolsControl.Options
                 member _.SetOptions(op) = DevToolsControl.Options <- op
-                member _.GetStores() = idToStore.Values |> Seq.map _.Id |> Seq.toArray
+                member _.GetStores() = idToStore.Keys |> Seq.filter (liveStore >> Option.isSome) |> Seq.toArray
                 member _.GetStoreById(id) = getStoreById id
                 member _.GetLogCategories() = Logging.enabled |> Seq.map (fun k -> k.Key , k.Value) |> Seq.toArray
                 member _.SetLogCategories(states) =
@@ -140,7 +161,9 @@ module ObservableStore =
         let mutable _model = Unchecked.defaultof<_>
         let mutable disposeListeners : (unit -> unit) list = []
         let mutable _disposed = false
-        let mutable dbgtracker = DebugTrackedObject.createDebugTrackedObject()
+        // The creation stack only while store logging is on: captured and formatted for every store, it cost more than the
+        // store (fsimgo #1620)
+        let mutable dbgtracker = if logEnabled() then DebugTrackedObject.createDebugTrackedObject() else Unchecked.defaultof<_>
 
         let onDispose f = disposeListeners <- f :: disposeListeners
 
@@ -161,16 +184,18 @@ module ObservableStore =
         member _.Value = model()
 
         member this.Update(f: 'Model -> 'Model) =
-            let newModel = f (model())
+            // A disposed store takes no update: Dispose left its model null, and a Cmd landing after it threw on that (fsimgo #1620)
+            if not _disposed then
+                let newModel = f (model())
 
-            // Send every update. Use 'distinctUntilChanged' with fastEquals to get previous behaviour
-            //Fable.Core.JS.console.log($"Update {_model} -> {newModel}")
-            if not (Helpers.fastEquals _model newModel) then
-                _model <- newModel
+                // Send every update. Use 'distinctUntilChanged' with fastEquals to get previous behaviour
+                //Fable.Core.JS.console.log($"Update {_model} -> {newModel}")
+                if not (Helpers.fastEquals _model newModel) then
+                    _model <- newModel
 
-                if subscribers.Count > 0 then
-                    subscribers.Values
-                        |> Seq.iter (fun s -> s.OnNext(_model))
+                    if subscribers.Count > 0 then
+                        subscribers.Values
+                            |> Seq.iter (fun s -> s.OnNext(_model))
 
         member this.Subscribe(observer: IObserver<'Model>): IDisposable =
             let id = uid

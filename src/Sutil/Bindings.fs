@@ -606,6 +606,11 @@ let eachiko_wrapper (items:IObservable<ICollectionWrapper<'T>>) (view : EachItem
                         let el = itemElement oldItem
                         if isNull el then
                             oldItem.Nodes |> Array.iter removeNode
+                        else if not (hasTransition false trans) then
+                            // No exit plays, so the item goes where it stands: pinned and moved to the end for an exit, it
+                            // read a computed style per item removed (fsimgo #1620)
+                            transitionNode el trans [Key (string oldItem.Key)] false
+                                ignore (fun _ -> oldItem.Nodes |> Array.iter removeNode)
                         else
                             fixPosition el
                             DomEdit.insertBefore anchor.parentNode el null

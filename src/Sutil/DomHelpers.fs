@@ -168,9 +168,17 @@ let internal applyIfText (f: Text -> unit) (n: Node) =
 let internal getNodeMap (doc: Document) : obj =
     NodeKey.getCreate doc.body NodeKey.NodeMap (fun () -> upcast {|  |})
 
+// The map holds each node through a WeakRef, and a node's cleanup takes its entry out: held strongly, it kept every node
+// Sutil ever made, and every closure on one, for the page's life (fsimgo #1620)
+[<Fable.Core.Emit("new WeakRef($0)")>]
+let private weakRef (n: Node) : obj = Fable.Core.Util.jsNative
+
+[<Fable.Core.Emit("$0.deref()")>]
+let private deref (r: obj) : Node = Fable.Core.Util.jsNative
+
 let internal setSvId (n: Node) id =
     let map = getNodeMap n.ownerDocument
-    Interop.set map (string id) n
+    Interop.set map (string id) (weakRef n)
     Interop.set n SvIdKey id
 
     // if (isElementNode n) then
@@ -186,7 +194,7 @@ let internal findNodeWithSvId (doc: Document) id : Node option =
     let key = string id
 
     match Interop.exists map key with
-    | true -> Some(Interop.get map key)
+    | true -> deref (Interop.get map key) |> Option.ofObj
     | _ -> None
 
 //let getId n =
@@ -217,17 +225,17 @@ let nodeStrShort (node: Node) =
     if isNull node then
         "null"
     else
-        let mutable tc = node.textContent
-
-        if tc.Length > 16 then
-            tc <- tc.Substring(0, 16) + "..."
+        // textContent only where it is shown: an element's is a walk of its whole subtree (fsimgo #1620)
+        let shortText () =
+            let tc = node.textContent
+            if tc.Length > 16 then tc.Substring(0, 16) + "..." else tc
 
         match node.nodeType with
         | ElementNodeType ->
             let e = node :?> HTMLElement
             $"<{e.tagName.ToLower()}> #{svId node}"
-        | TextNodeType -> $"text:\"{tc}\" #{svId node}"
-        | _ -> $"?'{tc}'#{svId node}"
+        | TextNodeType -> $"text:\"{shortText ()}\" #{svId node}"
+        | _ -> $"?'{shortText ()}'#{svId node}"
 
 open Fable.Core.JsInterop
 
@@ -273,9 +281,18 @@ let internal getDisposables (node: Node) : IDisposable[]  =
 
 let private clearDisposables (node: Node) : unit = Interop.delete node NodeKey.Disposables
 
+// Sutil's own Unmount and ElementReady events go only to a node something listens on for them: dispatched to every node
+// built or removed, they cost one event per node with nearly none listening (fsimgo #1620)
+let private listensKey (event: string) = "__sutil_listens_" + event
+
+let internal markListener (target: obj) (event: string) =
+    if event = Event.Unmount || event = Event.ElementReady then Interop.set target (listensKey event) true
+
+let internal hasListener (target: obj) (event: string) = Interop.exists target (listensKey event)
+
 // Call all registered disposables on this node
 let private cleanup (node: Node) : unit =
-    dispatchSimple node Event.Unmount
+    if hasListener node Event.Unmount then dispatchSimple node Event.Unmount
 
     let safeDispose (d: IDisposable) =
         try
@@ -289,6 +306,10 @@ let private cleanup (node: Node) : unit =
     d |> Array.iter safeDispose
 
     clearDisposables node
+
+    let doc = node.ownerDocument
+    if hasSvId node && not (isNull doc) && not (isNull doc.body) then
+        Interop.delete (getNodeMap doc) (string (svId node))
 
 
 let internal assertTrue condition message = if not condition then failwith message
@@ -308,23 +329,27 @@ module DomEdit =
         else
             Logging.log "dom" s
 
+    // The messages below are built only when something reads them: built first, they walked textContent on every insert
+    // and removal with the log off (fsimgo #1620)
+    let private logging () = Interop.exists window "domeditlog" || Logging.isEnabled "dom"
+
     let appendChild (parent: Node) (child: Node) =
-        log $"appendChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
+        if logging () then log $"appendChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
         parent.appendChild (child) |> ignore
-        log $"after: appendChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
+        if logging () then log $"after: appendChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
 
     let removeChild (parent: Node) (child: Node) =
-        log $"removeChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
+        if logging () then log $"removeChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
         cleanupDeep child
         parent.removeChild (child) |> ignore
-        log $"after: removeChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
+        if logging () then log $"after: removeChild parent='{nodeStrShort parent}' child='{nodeStrShort child}'"
 
     let insertBefore (parent: Node) (child: Node) (refNode: Node) =
-        log $"insertBefore parent='{nodeStrShort parent}' child='{nodeStrShort child}' refNode='{nodeStrShort refNode}'"
+        if logging () then log $"insertBefore parent='{nodeStrShort parent}' child='{nodeStrShort child}' refNode='{nodeStrShort refNode}'"
         parent.insertBefore (child, refNode) |> ignore
 
-        log
-            $"after: insertBefore parent='{nodeStrShort parent}' child='{nodeStrShort child}' refNode='{nodeStrShort refNode}'"
+        if logging () then
+            log $"after: insertBefore parent='{nodeStrShort parent}' child='{nodeStrShort child}' refNode='{nodeStrShort refNode}'"
 
     let insertAfter (parent: Node) (newChild: Node) (refChild: Node) =
         let beforeChild =
@@ -378,6 +403,7 @@ let rec internal expandNodes (nodes: Node[]) : Node[] =
 
 /// Add event listener using e.addEventListener. Return value is a (unit -> unit) function that will remove the event listener
 let listen<'E when 'E :> Event> (event: string) (e: EventTarget) (fn: ('E -> unit)) : (unit -> unit) =
+    markListener e event
     Interop.addEventListener (e, event, fn )
     // Removal must pass the SAME reference that was registered. The Browser.Types binding
     // eta-expands the handler into a fresh arrow, so it matches nothing and stop() is a no-op,
@@ -466,8 +492,9 @@ let rec waitUntilDebug (name:string) (wait: (unit -> unit) -> unit) (pred : unit
 let internal nodeIsConnected (node: Node) : bool = node?isConnected
 
 module ClassHelpers =
-    let splitBySpace (s: string) =
-        s.Split([| ' ' |], StringSplitOptions.RemoveEmptyEntries)
+    // A plain split: Fable's Split with options built a RegExp on every class attribute set (fsimgo #1620)
+    [<Fable.Core.Emit("$0.split(' ').filter(c => c !== '')")>]
+    let splitBySpace (s: string) : string[] = Fable.Core.Util.jsNative
 
     let setClass (className: string) (e: HTMLElement) = e.className <- className
 

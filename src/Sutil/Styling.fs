@@ -152,10 +152,14 @@ let private addStyleSheetText (doc:Document) styleName css =
 
 
 let private addStyleSheet (doc:Document) styleName (styleSheet : StyleSheetDefinitions) =
-    let style = newStyleElement doc
-    for entry in styleSheet do
-        entryToText (getClassMap styleSheet) styleName entry |> doc.createTextNode |> style.appendChild |> ignore
-    (fun () -> style.parentElement.removeChild(style) |> ignore)
+    // The class map once per sheet, and the whole text in one node before the <style> joins head: per rule, the map was
+    // built again and the page parsed the growing sheet again (fsimgo #1620)
+    let classMap = getClassMap styleSheet
+    let style = doc.createElement("style")
+    styleSheet |> Seq.map (entryToText classMap styleName) |> String.concat "" |> doc.createTextNode |> style.appendChild |> ignore
+    ("head" |> findElement doc).appendChild(style :> Node) |> ignore
+    // A sheet already out of head is gone, not an error at unmount (fsimgo #1620)
+    (fun () -> if not (isNull style.parentNode) then style.parentNode.removeChild(style) |> ignore)
 
 let addGlobalStyleSheet (doc:Document) (styleSheet : StyleSheetDefinitions) =
     addStyleSheet doc "" styleSheet
@@ -308,7 +312,18 @@ let withStyle styleSheet (element : SutilElement) : SutilElement =
     fun ctx ->
     let name = ctx.MakeName "sutil"
     let namedSheet = { Name = name; StyleSheet = styleSheet }
-    addStyleSheet ctx.Document name styleSheet |> ignore
-    ctx
-    |> ContextHelpers.withPreProcess (applyStyleSheet namedSheet)
-    |> build element )
+    let removeSheet = addStyleSheet ctx.Document name styleSheet
+    let nodes =
+        ctx
+        |> ContextHelpers.withPreProcess (applyStyleSheet namedSheet)
+        |> build element
+    // The sheet goes when the last node it styles unmounts; dropped, every mount left its <style> in head (fsimgo #1620)
+    if Array.isEmpty nodes then
+        SutilEffect.RegisterUnsubscribe(ctx.Host, removeSheet)
+    else
+        let live = ref nodes.Length
+        for node in nodes do
+            SutilEffect.RegisterUnsubscribe(node, fun () ->
+                live.Value <- live.Value - 1
+                if live.Value = 0 then removeSheet ())
+    nodes )

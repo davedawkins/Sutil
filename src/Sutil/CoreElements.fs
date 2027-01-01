@@ -118,7 +118,7 @@ let elns ns tag (xs: seq<SutilElement>) : SutilElement =
 
             // Effect 5
             //dispatchSimple e Event.ElementReady
-            CustomDispatch<unit>.dispatch( e, Event.ElementReady )
+            if hasListener e Event.ElementReady then CustomDispatch<unit>.dispatch( e, Event.ElementReady )
 
     //        Fable.Core.JS.console.log(buildLevelStr(), "-- returning ", nodeStrShort e)
             upcast e
@@ -162,7 +162,7 @@ let keyedEl (tag: string) (key: string) (init: seq<SutilElement>) (update: seq<S
                 // Effect 40
                 ctx.AddChild(e :> Node)
                 // Effect 5
-                CustomDispatch<_>.dispatch(e,Event.ElementReady)
+                if hasListener e Event.ElementReady then CustomDispatch<_>.dispatch(e,Event.ElementReady)
 
             upcast e
     )
@@ -374,6 +374,7 @@ let private _on<'E when 'E :> Browser.Types.Event> (event : string) (fn : 'E -> 
     //             Fable.Core.JS.console.log(" - " + event + ": default prevented", ctx.ParentElement )
 
     Interop.addEventListener(el , event,  handler )
+    markListener el event
     if (event = Event.Mount) then 
         // Fable.Core.JS.console.log("_onMount")
         ctx.OnMount.Add(ctx.ParentElement)
